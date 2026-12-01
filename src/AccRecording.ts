@@ -96,6 +96,7 @@ function prettyGroupPrefix (groupId: string): string {
 export default class AccRecording extends GenericBiosignalResource implements AccResource {
     /** ACC recording events (not including property change events). */
     static readonly EVENTS = { ...GenericBiosignalResource.EVENTS, ...AccEvents }
+
     /**
      * Whether `study` carries what a recording is built from: a name, and the channels and the header in `meta`.
      * @param study - The study context to check.
@@ -119,15 +120,11 @@ export default class AccRecording extends GenericBiosignalResource implements Ac
     protected _headers: BiosignalHeaderRecord | null = null
     protected _isAudioPlaying = false
     protected _recMontageTemplate: BiosignalMontageTemplate | null = null
-    /**
-     * Number of channels in `_channels` that came from the source file. `_applyDefaultSetups`
-     * appends one channel per magnitude derivation after these, so the activation memory budget
-     * uses this to avoid counting a derivation both as a channel and as a cache slot.
-     */
-    protected _sourceChannelCount = 0
     protected _samplingRate: number | null = null
     protected _sensorGroups: AccSensorGroup[] = []
     protected _service: AccService | null = null
+    /** Shorthand for accessing ACC module settings from the global runtime. */
+    #SETTINGS = (window.__EPICURRENTS__?.RUNTIME?.SETTINGS.modules.acc as AccModuleSettings) || null
     /**
      * Identifies the current setup run. {@link _supersedeSetup} moves it on, so a run that started under an earlier
      * value has been superseded; {@link _isSetupSuperseded} is the check.
@@ -140,8 +137,12 @@ export default class AccRecording extends GenericBiosignalResource implements Ac
     protected _setupOwnerGeneration = -1
     /** The cache setup in progress, shared by every call to {@link _completeSetup} made while it runs. */
     protected _setupRun: Promise<void> | null = null
-    /** Shorthand for accessing ACC module settings from the global runtime. */
-    #SETTINGS = (window.__EPICURRENTS__?.RUNTIME?.SETTINGS.modules.acc as AccModuleSettings) || null
+    /**
+     * Number of channels in `_channels` that came from the source file. `_applyDefaultSetups`
+     * appends one channel per magnitude derivation after these, so the activation memory budget
+     * uses this to avoid counting a derivation both as a channel and as a cache slot.
+     */
+    protected _sourceChannelCount = 0
 
     /**
      * Create an ACC recording. It starts no worker: the service is created and set up when the recording loads, and
@@ -227,307 +228,6 @@ export default class AccRecording extends GenericBiosignalResource implements Ac
 
     get sensorGroups (): AccSensorGroup[] {
         return this._sensorGroups
-    }
-
-    /**
-     * Commission the signal cache of a loaded recording, build its default montage and fill the cache. Calls made
-     * while a setup runs share it: the service reports ready only once the setup's first steps have landed, so a
-     * second run started before then would request the memory and commission the cache again.
-     */
-    protected _completeSetup (): Promise<void> {
-        if (this._setupRun) {
-            return this._setupRun
-        }
-        // Held before the run starts: its first step dispatches an event synchronously, and a listener that asks for
-        // the setup from that dispatch has to find this run rather than start a second one.
-        let settle = () => {}
-        let fail = (_reason: unknown) => {}
-        const run = new Promise<void>((resolve, reject) => {
-            settle = resolve
-            fail = reject
-        })
-        this._setupRun = run
-        // Cleared whatever the outcome, so a recording unloaded and activated again is set up again.
-        const clear = () => {
-            if (this._setupRun === run) {
-                this._setupRun = null
-            }
-        }
-        run.then(clear, clear)
-        this._runSetup().then(settle, fail)
-        return run
-    }
-
-    /**
-     * Leave the recording in `error` after a setup step failed. The reason goes first, so whatever reacts to the state
-     * finds it in place. The runtime deactivates a dataset member that enters `error`; the recording deactivates
-     * itself as well when it is still active after that, as one outside a dataset is.
-     * @param reason - What failed, as shown to the user.
-     */
-    protected _failSetup (reason: string) {
-        this.errorReason = reason
-        this.state = 'error'
-        if (this._isActive) {
-            this.isActive = false
-        }
-    }
-
-    /**
-     * Has the setup run that started under `generation` been superseded: the recording was unloaded or destroyed
-     * while the run was awaiting something. {@link _runSetup} checks after every await and stops without
-     * commissioning or dispatching anything more.
-     * @param generation - The value of `_setupGeneration` read when the run started.
-     */
-    protected _isSetupSuperseded (generation: number) {
-        return generation !== this._setupGeneration || (this._state as string) === 'destroyed'
-    }
-
-    /**
-     * Give back what a superseded setup run commissioned after the unload that superseded it had already released the
-     * buffers: the memory request, the mutex or the cache. A newer run that has taken the recording up owns what is
-     * commissioned now, and a destroyed recording has let go of its service, so both are left alone.
-     */
-    protected async _releaseSupersededSetup () {
-        if ((this._state as string) === 'destroyed' || this._setupOwnerGeneration === this._setupGeneration) {
-            return
-        }
-        try {
-            await this.releaseBuffers()
-        } catch (e: unknown) {
-            Log.warn(`Releasing the buffers of a superseded setup failed: ${String(e)}`, SCOPE)
-        }
-    }
-
-    /**
-     * Run one cache setup; see {@link _completeSetup}. Allocates the shared buffer (or the JS-heap cache), adds the
-     * `rec` montage, and caches the signals. Idempotent: a ready service means the work is already done, and a
-     * recording that has not loaded is not yet set up to receive it. A run superseded by an unload or a destroy stops
-     * at its next check.
-     */
-    protected async _runSetup (): Promise<void> {
-        if (!this._service?.isReady && this._state === 'ready') {
-            // Read before the first await; every await below is followed by a check against it.
-            const generation = this._setupGeneration
-            this._setupOwnerGeneration = generation
-            this.dispatchEvent(BiosignalResourceEvents.SIGNAL_CACHING_COMPLETE, 'before')
-            if (this._memoryManager) {
-                // Lock cell (1) + mutex meta fields (5: allocated, start, end,
-                // data_unit_duration, window_epoch). Must track the meta-field set in
-                // BiosignalMutex.
-                let totalMem = 6
-                const dataFieldsLen = BiosignalMutex.SIGNAL_DATA_POS
-                // Only the source channels: `_applyDefaultSetups` appends a channel per
-                // derivation to `_channels`, and the slot loop below budgets those. Sizing is
-                // in data time, which is what the worker allocates against — recording time
-                // includes interruptions, which occupy no samples.
-                // The samples cover the whole data units the mutex lays out, not just the recording's own length.
-                const coveredLength = BiosignalMutex.coveredLength(this._dataDuration)
-                for (const chan of this._channels.slice(0, this._sourceChannelCount)) {
-                    totalMem += Math.ceil(chan.samplingRate*coveredLength) + dataFieldsLen
-                }
-                for (const slot of this._derivationCacheSlots()) {
-                    totalMem += Math.max(slot.sampleCount, Math.ceil(slot.samplingRate*coveredLength))
-                                + dataFieldsLen
-                }
-                const memorySuccess = await this._service?.requestMemory(totalMem)
-                // Checked before the outcome is read: an unload that interrupted the request owns the state, and a
-                // request it made fail is no failure of the recording.
-                if (this._isSetupSuperseded(generation)) {
-                    return this._releaseSupersededSetup()
-                }
-                if (!memorySuccess) {
-                    Log.error(`Memory allocation failed.`, SCOPE)
-                    this._failSetup('Memory allocation failed')
-                    return
-                }
-                Log.debug(`Memory allocation complete.`, SCOPE)
-                const mutex = await this.setupMutex()
-                if (this._isSetupSuperseded(generation)) {
-                    return this._releaseSupersededSetup()
-                }
-                if (!mutex) {
-                    Log.error(`Mutex setup failed.`, SCOPE)
-                    this._failSetup('Mutex setup failed')
-                    return
-                }
-                Log.debug(`Buffer setup complete.`, SCOPE)
-            } else {
-                const dataCache = await this.setupCache()
-                if (this._isSetupSuperseded(generation)) {
-                    return this._releaseSupersededSetup()
-                }
-                if (!dataCache) {
-                    Log.error(`Data cache setup failed.`, SCOPE)
-                    this._failSetup('Data cache setup failed')
-                    return
-                }
-                Log.debug(`Data cache setup complete.`, SCOPE)
-            }
-            // Default montage ('rec') needs the mutex/cache in place;
-            // adding it before `cacheSignals` ensures it's the active
-            // montage by the time signals start arriving.
-            await this._applyDefaultMontages()
-            if (this._isSetupSuperseded(generation)) {
-                return this._releaseSupersededSetup()
-            }
-            Log.debug(`ACC recording initial setup complete.`, SCOPE)
-            const cacheOk = await this.cacheSignals()
-            if (this._isSetupSuperseded(generation)) {
-                return this._releaseSupersededSetup()
-            }
-            if (cacheOk === false) {
-                // The error reason is the one carrier of the user-facing wording, hint included: the log entry is
-                // raised without `announce`, since a host that reports a failed resource from its reason, as the
-                // interface does, would otherwise tell the user twice.
-                Log.error(
-                    `Signal caching failed for ${this.name}.`,
-                    SCOPE,
-                    new Error(`Signal caching failed for ${this.name}.`),
-                )
-                this._failSetup(this._errorReason || SIGNAL_CACHING_FAILED)
-            }
-            this.dispatchEvent(BiosignalResourceEvents.SIGNAL_CACHING_COMPLETE)
-        }
-    }
-
-    /**
-     * Read the channels and the header from the study, create the service and set up its worker, and attach the
-     * default setup. The setup is attached before the load resolves, so a recording that is ready has it: activation
-     * budgets the buffer from its derivations and builds the montage from the template it records.
-     * @param options - Options to load with; passed to the worker, which reads the file with them.
-     */
-    protected async _load (options?: ConfigStudyLoader) {
-        const source = this._source
-        if (!source || !AccRecording.isCompleteStudy(source)) {
-            Log.error(`Cannot load the ACC recording ${this.name}; its study is missing required properties.`, SCOPE)
-            this._errorReason = 'Recording study is incomplete'
-            return false
-        }
-        if (!this._headers) {
-            this._readSource(source)
-        }
-        // Read before the first await; every await below is followed by a check against it.
-        const generation = this._loadGeneration
-        let created: AccService | null = null
-        if (!this._service) {
-            const worker = this._getWorker?.() ?? null
-            if (!worker) {
-                Log.error(`Cannot load the ACC recording ${this.name}; there is no file worker for it.`, SCOPE)
-                this._errorReason = 'No file worker'
-                return false
-            }
-            created = new AccService(this, worker, this._memoryManager || undefined)
-            this._service = created
-        }
-        const duration = await this._service.setupWorker(
-            this._headers as BiosignalHeaderRecord,
-            source,
-            options,
-            this._formatHeader || undefined,
-        ).catch((e: unknown) => {
-            Log.error(`Error when preparing the worker for the ACC recording.`, SCOPE, e as Error)
-            return 0
-        })
-        // A recording unloaded or destroyed while its worker was being set up has nothing left to set up, and its state
-        // belongs to whatever superseded the load.
-        if (this._isLoadSuperseded(generation)) {
-            this._releaseSupersededService(created)
-            return false
-        }
-        if (!this._service) {
-            return false
-        }
-        if (!duration) {
-            this._errorReason = 'Setting up worker failed'
-            // A recording that failed to load is not loaded again, so a service created for this load would keep its
-            // worker running for nothing. The shutdown is not awaited: it waits on an answer from a worker that has
-            // just failed to give one, and the load's outcome does not depend on it.
-            if (created && this._service === created) {
-                this._service = null
-                created.destroy().catch((e: unknown) => {
-                    Log.warn(`Shutting down the ACC worker after a failed load failed: ${String(e)}`, SCOPE)
-                })
-            }
-            return false
-        }
-        this.totalDuration = duration
-        await this._applyDefaultSetups()
-        if (this._isLoadSuperseded(generation)) {
-            this._releaseSupersededService(created)
-            return false
-        }
-        if (!this._service) {
-            return false
-        }
-        return true
-    }
-
-    /**
-     * Build the source channels and take the header, the format header and the durations from the study's `meta`.
-     * @param source - A study that passes {@link AccRecording.isCompleteStudy}.
-     */
-    protected _readSource (source: StudyContext) {
-        const meta = source.meta as {
-            channels: BiosignalChannel[]
-            formatHeader?: object
-            header: BiosignalHeaderRecord
-        }
-        const channels = meta.channels
-        const header = meta.header
-        this._headers = header
-        if (!this._formatHeader && meta.formatHeader) {
-            this._formatHeader = meta.formatHeader
-        }
-        for (let i = 0; i < channels.length; i++) {
-            const ch = channels[i]
-            this._channels.push(new AccSourceChannel(
-                ch.name || `ch_${i}`,
-                ch.label || `ACC ${i + 1}`,
-                i,
-                ch.samplingRate || 0,
-                ch.visible ?? true,
-                ch.unit || 'g',
-                ch,
-            ))
-        }
-        this._sourceChannelCount = this._channels.length
-        // Raw-mode channel edits reach the plot through the resource, so relay them from here.
-        this._relaySourceChannelChanges(this._channels)
-        // ACC source channels render raw (no montage), so the
-        // `GenericBiosignalMontage` path that normally distributes baseline
-        // offsets never runs. Place each source channel at an equal vertical
-        // slot now.
-        calculateSignalOffsets(this._channels)
-        this._samplingRate = header.maxSamplingRate || channels[0]?.samplingRate || 0
-        this._dataDuration = header.dataDuration || 0
-        this._totalDuration = header.totalDuration || this._dataDuration
-        this._startTime = header.recordingStartTime ?? null
-    }
-
-    /**
-     * Supersede the setup in progress, if there is one: its run stops at its next check, and the next call to
-     * {@link _completeSetup} starts a run of its own. `unload` and `destroy` call this before anything they await,
-     * beside core's `_supersedeLoad`.
-     */
-    protected _supersedeSetup () {
-        this._setupGeneration++
-        this._setupRun = null
-    }
-
-    /**
-     * Shut down the service a superseded load created, so its worker does not outlive a load that set nothing up. A
-     * service the recording no longer holds has been released by whatever superseded the load, and one a later load
-     * has taken up is that load's to keep.
-     * @param created - The service the superseded load created; null when it used one the recording already had.
-     */
-    protected _releaseSupersededService (created: AccService | null) {
-        if (!created || this._service !== created || this._loadRun || this._state === 'ready') {
-            return
-        }
-        this._service = null
-        created.destroy().catch((e: unknown) => {
-            Log.warn(`Shutting down the ACC worker of a superseded load failed: ${String(e)}`, SCOPE)
-        })
     }
 
     /**
@@ -733,6 +433,35 @@ export default class AccRecording extends GenericBiosignalResource implements Ac
     }
 
     /**
+     * Commission the signal cache of a loaded recording, build its default montage and fill the cache. Calls made
+     * while a setup runs share it: the service reports ready only once the setup's first steps have landed, so a
+     * second run started before then would request the memory and commission the cache again.
+     */
+    protected _completeSetup (): Promise<void> {
+        if (this._setupRun) {
+            return this._setupRun
+        }
+        // Held before the run starts: its first step dispatches an event synchronously, and a listener that asks for
+        // the setup from that dispatch has to find this run rather than start a second one.
+        let settle = () => {}
+        let fail = (_reason: unknown) => {}
+        const run = new Promise<void>((resolve, reject) => {
+            settle = resolve
+            fail = reject
+        })
+        this._setupRun = run
+        // Cleared whatever the outcome, so a recording unloaded and activated again is set up again.
+        const clear = () => {
+            if (this._setupRun === run) {
+                this._setupRun = null
+            }
+        }
+        run.then(clear, clear)
+        this._runSetup().then(settle, fail)
+        return run
+    }
+
+    /**
      * Wraps the base resource's cascade-construction hook so the returned
      * montage is an `AccCascadeMontage` with `AccMontageChannel` rows. The
      * cascade reads raw signals directly via `getAllRawSignals` and bypasses
@@ -750,6 +479,102 @@ export default class AccRecording extends GenericBiosignalResource implements Ac
             name, this, setup, sourceLabel, rowCount, pageLength,
             this._memoryManager || undefined, config,
         )
+    }
+
+    /**
+     * Leave the recording in `error` after a setup step failed. The reason goes first, so whatever reacts to the state
+     * finds it in place. The runtime deactivates a dataset member that enters `error`; the recording deactivates
+     * itself as well when it is still active after that, as one outside a dataset is.
+     * @param reason - What failed, as shown to the user.
+     */
+    protected _failSetup (reason: string) {
+        this.errorReason = reason
+        this.state = 'error'
+        if (this._isActive) {
+            this.isActive = false
+        }
+    }
+
+    /**
+     * Has the setup run that started under `generation` been superseded: the recording was unloaded or destroyed
+     * while the run was awaiting something. {@link _runSetup} checks after every await and stops without
+     * commissioning or dispatching anything more.
+     * @param generation - The value of `_setupGeneration` read when the run started.
+     */
+    protected _isSetupSuperseded (generation: number) {
+        return generation !== this._setupGeneration || (this._state as string) === 'destroyed'
+    }
+
+    /**
+     * Read the channels and the header from the study, create the service and set up its worker, and attach the
+     * default setup. The setup is attached before the load resolves, so a recording that is ready has it: activation
+     * budgets the buffer from its derivations and builds the montage from the template it records.
+     * @param options - Options to load with; passed to the worker, which reads the file with them.
+     */
+    protected async _load (options?: ConfigStudyLoader) {
+        const source = this._source
+        if (!source || !AccRecording.isCompleteStudy(source)) {
+            Log.error(`Cannot load the ACC recording ${this.name}; its study is missing required properties.`, SCOPE)
+            this._errorReason = 'Recording study is incomplete'
+            return false
+        }
+        if (!this._headers) {
+            this._readSource(source)
+        }
+        // Read before the first await; every await below is followed by a check against it.
+        const generation = this._loadGeneration
+        let created: AccService | null = null
+        if (!this._service) {
+            const worker = this._getWorker?.() ?? null
+            if (!worker) {
+                Log.error(`Cannot load the ACC recording ${this.name}; there is no file worker for it.`, SCOPE)
+                this._errorReason = 'No file worker'
+                return false
+            }
+            created = new AccService(this, worker, this._memoryManager || undefined)
+            this._service = created
+        }
+        const duration = await this._service.setupWorker(
+            this._headers as BiosignalHeaderRecord,
+            source,
+            options,
+            this._formatHeader || undefined,
+        ).catch((e: unknown) => {
+            Log.error(`Error when preparing the worker for the ACC recording.`, SCOPE, e as Error)
+            return 0
+        })
+        // A recording unloaded or destroyed while its worker was being set up has nothing left to set up, and its state
+        // belongs to whatever superseded the load.
+        if (this._isLoadSuperseded(generation)) {
+            this._releaseSupersededService(created)
+            return false
+        }
+        if (!this._service) {
+            return false
+        }
+        if (!duration) {
+            this._errorReason = 'Setting up worker failed'
+            // A recording that failed to load is not loaded again, so a service created for this load would keep its
+            // worker running for nothing. The shutdown is not awaited: it waits on an answer from a worker that has
+            // just failed to give one, and the load's outcome does not depend on it.
+            if (created && this._service === created) {
+                this._service = null
+                created.destroy().catch((e: unknown) => {
+                    Log.warn(`Shutting down the ACC worker after a failed load failed: ${String(e)}`, SCOPE)
+                })
+            }
+            return false
+        }
+        this.totalDuration = duration
+        await this._applyDefaultSetups()
+        if (this._isLoadSuperseded(generation)) {
+            this._releaseSupersededService(created)
+            return false
+        }
+        if (!this._service) {
+            return false
+        }
+        return true
     }
 
     /**
@@ -800,6 +625,172 @@ export default class AccRecording extends GenericBiosignalResource implements Ac
         return false
     }
 
+    /**
+     * Build the source channels and take the header, the format header and the durations from the study's `meta`.
+     * @param source - A study that passes {@link AccRecording.isCompleteStudy}.
+     */
+    protected _readSource (source: StudyContext) {
+        const meta = source.meta as {
+            channels: BiosignalChannel[]
+            formatHeader?: object
+            header: BiosignalHeaderRecord
+        }
+        const channels = meta.channels
+        const header = meta.header
+        this._headers = header
+        if (!this._formatHeader && meta.formatHeader) {
+            this._formatHeader = meta.formatHeader
+        }
+        for (let i = 0; i < channels.length; i++) {
+            const ch = channels[i]
+            this._channels.push(new AccSourceChannel(
+                ch.name || `ch_${i}`,
+                ch.label || `ACC ${i + 1}`,
+                i,
+                ch.samplingRate || 0,
+                ch.visible ?? true,
+                ch.unit || 'g',
+                ch,
+            ))
+        }
+        this._sourceChannelCount = this._channels.length
+        // Raw-mode channel edits reach the plot through the resource, so relay them from here.
+        this._relaySourceChannelChanges(this._channels)
+        // ACC source channels render raw (no montage), so the
+        // `GenericBiosignalMontage` path that normally distributes baseline
+        // offsets never runs. Place each source channel at an equal vertical
+        // slot now.
+        calculateSignalOffsets(this._channels)
+        this._samplingRate = header.maxSamplingRate || channels[0]?.samplingRate || 0
+        this._dataDuration = header.dataDuration || 0
+        this._totalDuration = header.totalDuration || this._dataDuration
+        this._startTime = header.recordingStartTime ?? null
+    }
+
+    /**
+     * Shut down the service a superseded load created, so its worker does not outlive a load that set nothing up. A
+     * service the recording no longer holds has been released by whatever superseded the load, and one a later load
+     * has taken up is that load's to keep.
+     * @param created - The service the superseded load created; null when it used one the recording already had.
+     */
+    protected _releaseSupersededService (created: AccService | null) {
+        if (!created || this._service !== created || this._loadRun || this._state === 'ready') {
+            return
+        }
+        this._service = null
+        created.destroy().catch((e: unknown) => {
+            Log.warn(`Shutting down the ACC worker of a superseded load failed: ${String(e)}`, SCOPE)
+        })
+    }
+
+    /**
+     * Give back what a superseded setup run commissioned after the unload that superseded it had already released the
+     * buffers: the memory request, the mutex or the cache. A newer run that has taken the recording up owns what is
+     * commissioned now, and a destroyed recording has let go of its service, so both are left alone.
+     */
+    protected async _releaseSupersededSetup () {
+        if ((this._state as string) === 'destroyed' || this._setupOwnerGeneration === this._setupGeneration) {
+            return
+        }
+        try {
+            await this.releaseBuffers()
+        } catch (e: unknown) {
+            Log.warn(`Releasing the buffers of a superseded setup failed: ${String(e)}`, SCOPE)
+        }
+    }
+
+    /**
+     * Run one cache setup; see {@link _completeSetup}. Allocates the shared buffer (or the JS-heap cache), adds the
+     * `rec` montage, and caches the signals. Idempotent: a ready service means the work is already done, and a
+     * recording that has not loaded is not yet set up to receive it. A run superseded by an unload or a destroy stops
+     * at its next check.
+     */
+    protected async _runSetup (): Promise<void> {
+        if (!this._service?.isReady && this._state === 'ready') {
+            // Read before the first await; every await below is followed by a check against it.
+            const generation = this._setupGeneration
+            this._setupOwnerGeneration = generation
+            this.dispatchEvent(BiosignalResourceEvents.SIGNAL_CACHING_COMPLETE, 'before')
+            if (this._memoryManager) {
+                // Lock cell (1) + mutex meta fields (5: allocated, start, end,
+                // data_unit_duration, window_epoch). Must track the meta-field set in
+                // BiosignalMutex.
+                let totalMem = 6
+                const dataFieldsLen = BiosignalMutex.SIGNAL_DATA_POS
+                // Only the source channels: `_applyDefaultSetups` appends a channel per
+                // derivation to `_channels`, and the slot loop below budgets those. Sizing is
+                // in data time, which is what the worker allocates against — recording time
+                // includes interruptions, which occupy no samples.
+                // The samples cover the whole data units the mutex lays out, not just the recording's own length.
+                const coveredLength = BiosignalMutex.coveredLength(this._dataDuration)
+                for (const chan of this._channels.slice(0, this._sourceChannelCount)) {
+                    totalMem += Math.ceil(chan.samplingRate*coveredLength) + dataFieldsLen
+                }
+                for (const slot of this._derivationCacheSlots()) {
+                    totalMem += Math.max(slot.sampleCount, Math.ceil(slot.samplingRate*coveredLength))
+                                + dataFieldsLen
+                }
+                const memorySuccess = await this._service?.requestMemory(totalMem)
+                // Checked before the outcome is read: an unload that interrupted the request owns the state, and a
+                // request it made fail is no failure of the recording.
+                if (this._isSetupSuperseded(generation)) {
+                    return this._releaseSupersededSetup()
+                }
+                if (!memorySuccess) {
+                    Log.error(`Memory allocation failed.`, SCOPE)
+                    this._failSetup('Memory allocation failed')
+                    return
+                }
+                Log.debug(`Memory allocation complete.`, SCOPE)
+                const mutex = await this.setupMutex()
+                if (this._isSetupSuperseded(generation)) {
+                    return this._releaseSupersededSetup()
+                }
+                if (!mutex) {
+                    Log.error(`Mutex setup failed.`, SCOPE)
+                    this._failSetup('Mutex setup failed')
+                    return
+                }
+                Log.debug(`Buffer setup complete.`, SCOPE)
+            } else {
+                const dataCache = await this.setupCache()
+                if (this._isSetupSuperseded(generation)) {
+                    return this._releaseSupersededSetup()
+                }
+                if (!dataCache) {
+                    Log.error(`Data cache setup failed.`, SCOPE)
+                    this._failSetup('Data cache setup failed')
+                    return
+                }
+                Log.debug(`Data cache setup complete.`, SCOPE)
+            }
+            // Default montage ('rec') needs the mutex/cache in place;
+            // adding it before `cacheSignals` ensures it's the active
+            // montage by the time signals start arriving.
+            await this._applyDefaultMontages()
+            if (this._isSetupSuperseded(generation)) {
+                return this._releaseSupersededSetup()
+            }
+            Log.debug(`ACC recording initial setup complete.`, SCOPE)
+            const cacheOk = await this.cacheSignals()
+            if (this._isSetupSuperseded(generation)) {
+                return this._releaseSupersededSetup()
+            }
+            if (cacheOk === false) {
+                // The error reason is the one carrier of the user-facing wording, hint included: the log entry is
+                // raised without `announce`, since a host that reports a failed resource from its reason, as the
+                // interface does, would otherwise tell the user twice.
+                Log.error(
+                    `Signal caching failed for ${this.name}.`,
+                    SCOPE,
+                    new Error(`Signal caching failed for ${this.name}.`),
+                )
+                this._failSetup(this._errorReason || SIGNAL_CACHING_FAILED)
+            }
+            this.dispatchEvent(BiosignalResourceEvents.SIGNAL_CACHING_COMPLETE)
+        }
+    }
+
     /** Start playback of the loaded buffer from its beginning, dispatching the playback-started events. */
     protected async _startPlayback (): Promise<boolean> {
         try {
@@ -816,6 +807,16 @@ export default class AccRecording extends GenericBiosignalResource implements Ac
             Log.error(`Playing audio failed: ${(err as Error).message}`, SCOPE)
         }
         return false
+    }
+
+    /**
+     * Supersede the setup in progress, if there is one: its run stops at its next check, and the next call to
+     * {@link _completeSetup} starts a run of its own. `unload` and `destroy` call this before anything they await,
+     * beside core's `_supersedeLoad`.
+     */
+    protected _supersedeSetup () {
+        this._setupGeneration++
+        this._setupRun = null
     }
 
     async addCascadeMontagesFromEntries (entries: AccCascadeEntry[]): Promise<string[]> {
@@ -1013,34 +1014,6 @@ export default class AccRecording extends GenericBiosignalResource implements Ac
     }
 
     /**
-     * Synthesise a steady spectral tone from a pre-loaded signal segment and
-     * return the rendered buffer, without playing it (the caller draws it and
-     * hands it to {@link playBuffer}). An explicit `speedUp` scales every peak
-     * by the same fixed multiplier (peak × speedUp) instead of normalising the
-     * dominant peak to a target, so pitch tracks the tremor frequency (slow
-     * lower, fast higher) while multiple prominent peaks stack into a dissonant
-     * cluster.
-     * @param signal - Time-domain samples of the segment to sonify.
-     * @param samplingRate - Sampling rate of `signal` in Hz.
-     * @param speedUp - Fixed frequency multiplier; omitted falls back to the synthesizer's target fundamental.
-     */
-    async synthesizeSegment (
-        signal: Float32Array,
-        samplingRate: number,
-        speedUp?: number,
-    ): Promise<AudioBuffer | null> {
-        if (!signal?.length) {
-            return null
-        }
-        const synthesizer = getSynthesizer('spectral-tone')
-        if (!synthesizer) {
-            return null
-        }
-        const opts: SpectralToneSynthesisOptions = speedUp ? { speedUp } : {}
-        return synthesizer.synthesize([signal], samplingRate || this._samplingRate || 0, opts)
-    }
-
-    /**
      * Load the recording; see {@link load}.
      */
     prepare (options?: ConfigStudyLoader) {
@@ -1139,6 +1112,34 @@ export default class AccRecording extends GenericBiosignalResource implements Ac
 
     setAudioPlaybackRate (rate: number): void {
         this._audio.setPlaybackRate(rate)
+    }
+
+    /**
+     * Synthesise a steady spectral tone from a pre-loaded signal segment and
+     * return the rendered buffer, without playing it (the caller draws it and
+     * hands it to {@link playBuffer}). An explicit `speedUp` scales every peak
+     * by the same fixed multiplier (peak × speedUp) instead of normalising the
+     * dominant peak to a target, so pitch tracks the tremor frequency (slow
+     * lower, fast higher) while multiple prominent peaks stack into a dissonant
+     * cluster.
+     * @param signal - Time-domain samples of the segment to sonify.
+     * @param samplingRate - Sampling rate of `signal` in Hz.
+     * @param speedUp - Fixed frequency multiplier; omitted falls back to the synthesizer's target fundamental.
+     */
+    async synthesizeSegment (
+        signal: Float32Array,
+        samplingRate: number,
+        speedUp?: number,
+    ): Promise<AudioBuffer | null> {
+        if (!signal?.length) {
+            return null
+        }
+        const synthesizer = getSynthesizer('spectral-tone')
+        if (!synthesizer) {
+            return null
+        }
+        const opts: SpectralToneSynthesisOptions = speedUp ? { speedUp } : {}
+        return synthesizer.synthesize([signal], samplingRate || this._samplingRate || 0, opts)
     }
 
     unload () {
