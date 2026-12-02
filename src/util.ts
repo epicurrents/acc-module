@@ -23,9 +23,11 @@ const SCOPE = 'acc-util'
 
 /**
  * Default channel-label parsing rule — `<group>_<axis>`. The `axis` group is
- * matched case-insensitively against `x` / `y` / `z`.
+ * matched case-insensitively against `x` / `y` / `z`. A group may carry a
+ * laterality prefix, `d_` (dexter, right) or `s_` (sinister, left), as in
+ * `s_wrist_x`, which stays part of the group's identity.
  */
-const DEFAULT_PATTERN = '^(?<group>[A-Za-z0-9]+)_(?<axis>[xyzXYZ])$'
+const DEFAULT_PATTERN = '^(?<group>(?:[dsDS]_)?[A-Za-z0-9]+)_(?<axis>[xyzXYZ])$'
 
 const capitalise = (s: string): string =>
     s.length ? s[0].toUpperCase() + s.slice(1).toLowerCase() : s

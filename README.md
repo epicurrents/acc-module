@@ -26,7 +26,7 @@ A recording is built unloaded, by `AccStudyLoader` from a study the CSV importer
 Channel naming
 --------------
 
-Default pattern: `^(?<group>[A-Za-z0-9]+)_(?<axis>[xyzXYZ])$`. So `wrist_x` / `wrist_y` / `wrist_z` parse as one `wrist` group; `leftwrist_x` + `rightwrist_x` produce two distinct groups.
+Default pattern: `^(?<group>(?:[dsDS]_)?[A-Za-z0-9]+)_(?<axis>[xyzXYZ])$`. So `wrist_x` / `wrist_y` / `wrist_z` parse as one `wrist` group. A group may carry a laterality prefix, `d_` (dexter, right) or `s_` (sinister, left): `s_wrist_x` + `d_wrist_x` produce two distinct groups, `s_wrist` and `d_wrist`, labelled `L Wrist` and `R Wrist`. A side spelled into the group name (`leftwrist_x`, `rightwrist_x`) is read the same way.
 
 Group names match case-insensitively, as axis letters do, so `Wrist_x` and `wrist_y` belong to the same group. The group's display label takes the first spelling seen, capitalised.
 
@@ -39,8 +39,10 @@ Side-colour map
 
 | Prefix       | Laterality              |
 | ------------ | ----------------------- |
-| `leftwrist`  | `s` (sinister / left)   |
-| `rightwrist` | `d` (dexter / right)    |
+| `s_`         | `s` (sinister / left)   |
+| `d_`         | `d` (dexter / right)    |
+| `leftwrist`  | `s`                     |
+| `rightwrist` | `d`                     |
 | `leftankle`  | `s`                     |
 | `rightankle` | `d`                     |
 | _unmatched_  | `''` (midline)          |

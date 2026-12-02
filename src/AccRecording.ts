@@ -74,15 +74,21 @@ const SIGNAL_CACHING_FAILED =
 const STETHOSCOPE_WINDOW_SECONDS = 60
 
 /**
- * Map a sensor-group id to a short display prefix. `leftwrist` → `L Wrist`,
- * `rightankle` → `R Ankle`, `wrist` → `Wrist`. Inputs without a `left` /
- * `right` prefix come through unchanged with the first letter capitalised.
+ * Map a sensor-group id to a short display prefix. `s_wrist` and `leftwrist` → `L Wrist`,
+ * `d_ankle` and `rightankle` → `R Ankle`, `wrist` → `Wrist`. Inputs without a side
+ * prefix come through unchanged with the first letter capitalised.
  */
 function prettyGroupPrefix (groupId: string): string {
     const lower = groupId.toLowerCase()
     let side = ''
     let rest = groupId
-    if (lower.startsWith('left')) {
+    if (lower.startsWith('s_')) {
+        side = 'L'
+        rest = groupId.slice(2)
+    } else if (lower.startsWith('d_')) {
+        side = 'R'
+        rest = groupId.slice(2)
+    } else if (lower.startsWith('left')) {
         side = 'L'
         rest = groupId.slice(4)
     } else if (lower.startsWith('right')) {

@@ -95,6 +95,24 @@ describe('parseSensorGroups', () => {
         expect(byId.chest).toBe('')
     })
 
+    it('groups axes whose site carries a laterality prefix', () => {
+        const groups = parseSensorGroups(
+            [
+                ch('s_wrist_x', 0), ch('S_Wrist_Y', 1), ch('s_wrist_z', 2),
+                ch('d_wrist_x', 3), ch('d_wrist_y', 4), ch('d_wrist_z', 5),
+                ch('wrist_x', 6), ch('wrist_y', 7), ch('wrist_z', 8),
+                ch('q_wrist_x', 9),
+            ],
+            { sideMap: [['s_', 's'], ['d_', 'd']] },
+        )
+        const byId = Object.fromEntries(groups.map(g => [g.id, g]))
+        expect(Object.keys(byId).sort()).toEqual(['d_wrist', 's_wrist', 'wrist'])
+        expect(byId.s_wrist.laterality).toBe('s')
+        expect(byId.d_wrist.laterality).toBe('d')
+        expect(byId.wrist.laterality).toBe('')
+        expect(byId.s_wrist.axes).toEqual({ x: 0, y: 1, z: 2 })
+    })
+
     it('zeros samplingRate when the group axes disagree', () => {
         const groups = parseSensorGroups([
             ch('wrist_x', 0, 100),

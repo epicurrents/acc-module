@@ -11,11 +11,12 @@ import type { AccModuleSettings } from '#types'
 const accSettings: AccModuleSettings = {
     /**
      * Canonical IMU layout: `<group>_<axis>` (e.g. `wrist_x`, `wrist_y`,
-     * `wrist_z`). Override via the host config when the source file uses a
-     * different convention. The regex MUST have two named capture groups
-     * called `group` and `axis`.
+     * `wrist_z`), the group optionally sided with `d_` or `s_` (`s_wrist_x`).
+     * Override via the host config when the source file uses a different
+     * convention. The regex MUST have two named capture groups called `group`
+     * and `axis`.
      */
-    channelNamePattern: '^(?<group>[A-Za-z0-9]+)_(?<axis>[xyzXYZ])$',
+    channelNamePattern: '^(?<group>(?:[dsDS]_)?[A-Za-z0-9]+)_(?<axis>[xyzXYZ])$',
     events: {
         convertPatterns: [] as [string, BiosignalAnnotationEvent][],
         ignorePatterns: [] as string[],
@@ -53,6 +54,8 @@ const accSettings: AccModuleSettings = {
      * groups land at `''` and pick up the midline trace colour.
      */
     sideMap: [
+        ['s_', 's'],
+        ['d_', 'd'],
         ['leftwrist', 's'],
         ['rightwrist', 'd'],
         ['leftankle', 's'],
