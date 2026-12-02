@@ -25,7 +25,7 @@ import {
     getSynthesizer,
 } from '@epicurrents/core'
 import { AssetEvents, BiosignalResourceEvents } from '@epicurrents/core/events'
-import { calculateSignalOffsets, INDEX_NOT_ASSIGNED } from '@epicurrents/core/util'
+import { calculateSignalOffsets, INDEX_NOT_ASSIGNED, markChannelVariants } from '@epicurrents/core/util'
 import type {
     AudioSynthesisMethod,
     BiosignalChannel,
@@ -288,8 +288,10 @@ export default class AccRecording extends GenericBiosignalResource implements Ac
             samplingRate: ch.samplingRate,
             scale: 0,
             unit: ch.unit,
+            variantOf: ch.variantOf,
         }))
-        const groups = parseSensorGroups(this._channels, {
+        // A kept variant carries its channel's label and belongs to no group of its own.
+        const groups = parseSensorGroups(this._channels.filter(ch => !ch.variantOf), {
             pattern: settings?.channelNamePattern,
             sideMap: settings?.sideMap,
         })
@@ -638,10 +640,11 @@ export default class AccRecording extends GenericBiosignalResource implements Ac
     protected _readSource (source: StudyContext) {
         const meta = source.meta as {
             channels: BiosignalChannel[]
+            channelVariants?: Record<string, string>
             formatHeader?: object
             header: BiosignalHeaderRecord
         }
-        const channels = meta.channels
+        const channels = markChannelVariants(meta.channels, meta.channelVariants)
         const header = meta.header
         this._headers = header
         if (!this._formatHeader && meta.formatHeader) {
