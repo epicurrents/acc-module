@@ -11,6 +11,7 @@
  * @license    Apache-2.0
  */
 
+import AccRecording from '../src/AccRecording'
 import AccEvent from '../src/components/AccEvent'
 import AccLabel from '../src/components/AccLabel'
 import type { AnnotationEventTemplate, AnnotationLabelTemplate } from '@epicurrents/core/types'
@@ -27,6 +28,10 @@ const labelTemplate = (over: Partial<AnnotationLabelTemplate> = {}) => ({
     label: 'Artefact',
     ...over,
 }) as AnnotationLabelTemplate
+
+;(window as unknown as { __EPICURRENTS__: unknown }).__EPICURRENTS__ = {
+    RUNTIME: { SETTINGS: { addPropertyUpdateHandler: () => {}, app: {}, modules: { acc: {} } } },
+}
 
 describe('AccEvent.fromTemplate', () => {
     it('preserves an explicitly hidden event', () => {
@@ -74,5 +79,20 @@ describe('AccLabel.fromTemplate', () => {
 
     it('preserves a zero priority', () => {
         expect(AccLabel.fromTemplate(labelTemplate({ priority: 0 })).priority).toBe(0)
+    })
+})
+
+describe('AccRecording annotations from a template', () => {
+    it('are of the ACC classes, which core builds annotation sets with', () => {
+        const recording = new AccRecording('rec')
+        expect(recording.addAnnotationSets({
+            events: [eventTemplate({ codes: { hed: 'x' }, start: 3 })], id: 'a', label: 'Rater A',
+            labels: [labelTemplate()],
+        })).toBe(true)
+        const [, set] = recording.annotationSets
+        expect(set.events[0]).toBeInstanceOf(AccEvent)
+        expect(set.events[0]).toMatchObject({ annotator: 'Rater A', codes: { hed: 'x' }, locked: true, start: 3 })
+        expect(set.labels[0]).toBeInstanceOf(AccLabel)
+        expect(recording.events).toHaveLength(0)
     })
 })

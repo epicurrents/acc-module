@@ -27,6 +27,8 @@ import {
 import { AssetEvents, BiosignalResourceEvents } from '@epicurrents/core/events'
 import { calculateSignalOffsets, INDEX_NOT_ASSIGNED, markChannelVariants } from '@epicurrents/core/util'
 import type {
+    AnnotationEventTemplate,
+    AnnotationLabelTemplate,
     AudioSynthesisMethod,
     BiosignalChannel,
     BiosignalChannelTemplate,
@@ -46,6 +48,8 @@ import type {
 } from '@epicurrents/core/types'
 import { Log } from 'scoped-event-log'
 import AccCascadeMontage from '#components/AccCascadeMontage'
+import AccEvent from '#components/AccEvent'
+import AccLabel from '#components/AccLabel'
 import AccMontage from '#components/AccMontage'
 import AccService from '#service/AccService'
 import AccSourceChannel from '#components/AccSourceChannel'
@@ -489,6 +493,10 @@ export default class AccRecording extends GenericBiosignalResource implements Ac
         )
     }
 
+    protected override _eventFromTemplate (template: AnnotationEventTemplate) {
+        return AccEvent.fromTemplate(template)
+    }
+
     /**
      * Leave the recording in `error` after a setup step failed. The reason goes first, so whatever reacts to the state
      * finds it in place. The runtime deactivates a dataset member that enters `error`; the recording deactivates
@@ -511,6 +519,10 @@ export default class AccRecording extends GenericBiosignalResource implements Ac
      */
     protected _isSetupSuperseded (generation: number) {
         return generation !== this._setupGeneration || (this._state as string) === 'destroyed'
+    }
+
+    protected override _labelFromTemplate (template: AnnotationLabelTemplate) {
+        return AccLabel.fromTemplate(template)
     }
 
     /**
